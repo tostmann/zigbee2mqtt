@@ -4,7 +4,7 @@ import * as data from "../mocks/data";
 import {mockLogger} from "../mocks/logger";
 import {events as mockMQTTEvents, mockMQTTPublishAsync} from "../mocks/mqtt";
 import {flushPromises} from "../mocks/utils";
-import {devices, events as mockZHEvents, returnDevices} from "../mocks/zigbeeHerdsman";
+import {devices, groups, events as mockZHEvents, resetGroupMembers, returnDevices} from "../mocks/zigbeeHerdsman";
 
 import assert from "node:assert";
 import {stringify} from "../../lib/util/stringify";
@@ -135,6 +135,14 @@ describe("Extension: Availability", () => {
         await setTimeAndAdvanceTimers(utils.hours(26));
         expect(devices.remote.ping).toHaveBeenCalledTimes(0);
         expect(mockMQTTPublishAsync).toHaveBeenCalledWith("zigbee2mqtt/remote/availability", stringify({state: "offline"}), {retain: true, qos: 1});
+    });
+
+    it("Should not track availability for the coordinator when its last seen changes", async () => {
+        mockMQTTPublishAsync.mockClear();
+        await mockZHEvents.lastSeenChanged({device: devices.coordinator});
+
+        await setTimeAndAdvanceTimers(utils.hours(26));
+        expect(mockMQTTPublishAsync).not.toHaveBeenCalledWith("zigbee2mqtt/Coordinator/availability", expect.any(String), expect.any(Object));
     });
 
     it("Should reset ping timer when device last seen changes for active device", async () => {
@@ -311,6 +319,30 @@ describe("Extension: Availability", () => {
         expect(endpoint.read).toHaveBeenCalledTimes(1);
     });
 
+    it("uses the current endpoint after replacing a device with the same IEEE address", async () => {
+        const {ieeeAddr} = devices.bulb_color;
+        const first = controller.zigbee.resolveEntity(ieeeAddr);
+        assert(first?.isDevice());
+        const previousEndpoint = vi.spyOn(first, "endpoint");
+        controller.eventBus.emitDeviceAnnounce({device: first});
+        await setTimeAndAdvanceTimers(utils.seconds(2));
+        expect(previousEndpoint).toHaveBeenCalled();
+        previousEndpoint.mockClear();
+
+        controller.eventBus.emitEntityRemoved({entity: first, name: first.name});
+        controller.zigbee.removeDeviceFromLookup(ieeeAddr);
+        const current = controller.zigbee.resolveEntity(ieeeAddr);
+        assert(current?.isDevice() && current !== first);
+        await current.resolveDefinition();
+        const currentEndpoint = vi.spyOn(current, "endpoint");
+        controller.eventBus.emitDeviceAnnounce({device: current});
+        await setTimeAndAdvanceTimers(utils.seconds(2));
+        expect(previousEndpoint).not.toHaveBeenCalled();
+        expect(currentEndpoint).toHaveBeenCalled();
+        currentEndpoint.mockRestore();
+        previousEndpoint.mockRestore();
+    });
+
     it("Should republish availability when device is renamed", async () => {
         mockMQTTPublishAsync.mockClear();
 
@@ -363,6 +395,19 @@ describe("Extension: Availability", () => {
         });
     });
 
+    it("Should publish availability for groups that contain the coordinator", async () => {
+        groups.group_tradfri_remote.members.push(devices.coordinator.endpoints[0]);
+        settings.set(["devices", devices.bulb_color_2.ieeeAddr, "availability"], true);
+        await resetExtension();
+
+        expect(mockMQTTPublishAsync).toHaveBeenCalledWith("zigbee2mqtt/group_tradfri_remote/availability", stringify({state: "online"}), {
+            retain: true,
+            qos: 1,
+        });
+        expect(mockMQTTPublishAsync).not.toHaveBeenCalledWith("zigbee2mqtt/Coordinator/availability", expect.any(String), expect.any(Object));
+        resetGroupMembers();
+    });
+
     it("Should clear the ping queue on stop", async () => {
         const availability = controller.getExtension("Availability")! as Availability;
         // @ts-expect-error private
@@ -382,6 +427,28 @@ describe("Extension: Availability", () => {
         // Validate the stop-interrupt implicitly by checking that it prevents further function invocations
         expect(publishAvailabilitySpy).not.toHaveBeenCalled();
         devices.bulb_color.ping = vi.fn(); // ensure reset
+    });
+
+    it("Should drain the ping queue in one run instead of re-entering per device", async () => {
+        // Re-entering after every ping kept each finished ping's promise pending until the queue ran empty. A queue
+        // that never runs empty (unreachable routers pinged back-to-back) grew that chain without bound.
+        const availability = controller.getExtension("Availability")! as Availability;
+        // @ts-expect-error private
+        const executeNextSpy = vi.spyOn(availability, "pingQueueExecuteNext");
+
+        for (const zh of [devices.bulb_color, devices.bulb_2, devices.ZNCZ02LM]) {
+            // @ts-expect-error private
+            availability.addToPingQueue(controller.zigbee.resolveEntity(zh));
+        }
+        await flushPromises();
+
+        expect(devices.bulb_color.ping).toHaveBeenCalledTimes(1);
+        expect(devices.bulb_2.ping).toHaveBeenCalledTimes(1);
+        expect(devices.ZNCZ02LM.ping).toHaveBeenCalledTimes(1);
+        // @ts-expect-error private
+        expect(availability.pingQueue).toEqual([]);
+        // once per addToPingQueue, none from inside the run
+        expect(executeNextSpy).toHaveBeenCalledTimes(3);
     });
 
     it("Should prevent instance restart", async () => {
